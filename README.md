@@ -1,11 +1,11 @@
----
-title: AI 이미지 업스케일러
-emoji: 🖼️
-colorFrom: blue
-colorTo: purple
-sdk: gradio
-sdk_version: 5.12.0
-app_file: app.py
-pinned: false
-license: mit
----
+# 🖼️ 이미지 업스케일러 & 보정 도구
+
+이미지를 고화질로 변환하고 자동 보정하는 웹 도구입니다.
+
+## 기능
+- 이미지 업스케일링 (최대 4배 확대)
+- 노이즈(잡티) 제거
+- 선명도 보정
+- 자동 대비/밝기 보정
+- 커스텀 사이즈 리사이징
+- 다중 이미지 일괄 처리 + ZIP 다운로드

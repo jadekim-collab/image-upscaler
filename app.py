@@ -8,116 +8,109 @@ from pathlib import Path
 import cv2
 import gradio as gr
 import numpy as np
-from PIL import Image
-
-# Real-ESRGAN 관련 임포트 (HF Spaces에서만 GPU 사용)
-try:
-    import spaces
-    GPU_DECORATOR = spaces.GPU(duration=120)
-except ImportError:
-    GPU_DECORATOR = lambda fn: fn
-
-try:
-    import torch
-    from basicsr.archs.rrdbnet_arch import RRDBNet
-    from realesrgan import RealESRGANer
-    REALESRGAN_AVAILABLE = True
-except ImportError:
-    REALESRGAN_AVAILABLE = False
-
-# ---------------------------------------------------------------------------
-# A. 모델 초기화 (lazy loading)
-# ---------------------------------------------------------------------------
-_upsampler = None
-
-
-def load_model():
-    """Real-ESRGAN 4x 모델을 로드합니다. 첫 호출 시 가중치를 자동 다운로드합니다."""
-    global _upsampler
-    if _upsampler is not None:
-        return _upsampler
-
-    model = RRDBNet(
-        num_in_ch=3,
-        num_out_ch=3,
-        num_feat=64,
-        num_block=23,
-        num_grow_ch=32,
-    )
-
-    use_half = torch.cuda.is_available()
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    _upsampler = RealESRGANer(
-        scale=4,
-        model_path="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
-        model=model,
-        tile=256,
-        tile_pad=10,
-        half=use_half,
-        device=device,
-    )
-    return _upsampler
+from PIL import Image, ImageEnhance, ImageFilter
 
 
 # ---------------------------------------------------------------------------
-# B. 이미지 처리 파이프라인
+# A. 이미지 처리 함수들
 # ---------------------------------------------------------------------------
 
-def upscale_with_ai(img_bgr: np.ndarray) -> np.ndarray:
-    """Real-ESRGAN으로 4배 업스케일링 + 노이즈 제거."""
-    upsampler = load_model()
-    output, _ = upsampler.enhance(img_bgr, outscale=4)
-    return output
+def upscale_image(img: np.ndarray, scale: int) -> np.ndarray:
+    """LANCZOS 보간법으로 이미지를 확대합니다."""
+    h, w = img.shape[:2]
+    return cv2.resize(img, (w * scale, h * scale), interpolation=cv2.INTER_LANCZOS4)
 
 
-def upscale_with_pillow(img_bgr: np.ndarray) -> np.ndarray:
-    """Pillow LANCZOS로 4배 업스케일링 (폴백)."""
-    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-    pil_img = Image.fromarray(img_rgb)
-    w, h = pil_img.size
-    pil_img = pil_img.resize((w * 4, h * 4), Image.LANCZOS)
-    return cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+def denoise_image(img: np.ndarray, strength: int) -> np.ndarray:
+    """노이즈(잡티)를 제거합니다."""
+    if strength == 0:
+        return img
+    # fastNlMeansDenoisingColored: 색상 이미지 전용 노이즈 제거
+    h_value = strength * 3  # strength 1=약하게, 2=보통, 3=강하게
+    return cv2.fastNlMeansDenoisingColored(img, None, h_value, h_value, 7, 21)
 
 
-def resize_image(img_bgr: np.ndarray, width: int, height: int) -> np.ndarray:
+def sharpen_image(img: np.ndarray, amount: float) -> np.ndarray:
+    """이미지를 선명하게 보정합니다 (언샤프 마스크)."""
+    if amount == 0:
+        return img
+    # 가우시안 블러 후 원본과의 차이를 강조하여 선명도 향상
+    blurred = cv2.GaussianBlur(img, (0, 0), 3)
+    sharpened = cv2.addWeighted(img, 1.0 + amount, blurred, -amount, 0)
+    return np.clip(sharpened, 0, 255).astype(np.uint8)
+
+
+def auto_contrast(img: np.ndarray) -> np.ndarray:
+    """자동 대비/밝기 보정 (CLAHE)."""
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+    l_channel, a, b = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l_channel = clahe.apply(l_channel)
+    lab = cv2.merge([l_channel, a, b])
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+
+def resize_to_target(img: np.ndarray, width: int, height: int) -> np.ndarray:
     """지정된 크기로 리사이즈합니다."""
-    return cv2.resize(img_bgr, (width, height), interpolation=cv2.INTER_LANCZOS4)
+    return cv2.resize(img, (width, height), interpolation=cv2.INTER_LANCZOS4)
 
 
-def process_single(file_path: str, target_w: int | None, target_h: int | None, use_ai: bool) -> tuple[np.ndarray, str]:
+# ---------------------------------------------------------------------------
+# B. 단일 이미지 처리
+# ---------------------------------------------------------------------------
+
+def process_single(
+    file_path: str,
+    scale: int,
+    denoise_strength: int,
+    sharpen_amount: float,
+    use_auto_contrast: bool,
+    target_w: int | None,
+    target_h: int | None,
+) -> tuple[np.ndarray, str]:
     """단일 이미지를 처리하고 (결과 BGR 배열, 상태 메시지)를 반환합니다."""
     img = cv2.imread(file_path, cv2.IMREAD_UNCHANGED)
     if img is None:
         raise ValueError(f"이미지를 읽을 수 없습니다: {file_path}")
 
-    # 알파 채널이 있으면 BGR로 변환
+    # 알파 채널 또는 흑백 처리
     if len(img.shape) == 2:
         img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     elif img.shape[2] == 4:
         img = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
 
-    status = ""
+    original_h, original_w = img.shape[:2]
+    steps = []
 
-    # 업스케일링
-    if use_ai and REALESRGAN_AVAILABLE:
-        try:
-            img = upscale_with_ai(img)
-            status = "AI 업스케일링 완료"
-        except Exception as e:
-            img = upscale_with_pillow(img)
-            status = f"AI 업스케일링 실패 → Pillow로 대체 처리 ({e})"
-    else:
-        img = upscale_with_pillow(img)
-        if not REALESRGAN_AVAILABLE and use_ai:
-            status = "Real-ESRGAN 미설치 → Pillow로 대체 처리"
-        else:
-            status = "Pillow 업스케일링 완료"
+    # 1. 업스케일링
+    if scale > 1:
+        img = upscale_image(img, scale)
+        steps.append(f"{scale}배 확대")
 
-    # 커스텀 리사이즈
+    # 2. 노이즈 제거
+    if denoise_strength > 0:
+        labels = {1: "약하게", 2: "보통", 3: "강하게"}
+        img = denoise_image(img, denoise_strength)
+        steps.append(f"노이즈 제거({labels[denoise_strength]})")
+
+    # 3. 자동 대비 보정
+    if use_auto_contrast:
+        img = auto_contrast(img)
+        steps.append("대비 보정")
+
+    # 4. 선명도 보정
+    if sharpen_amount > 0:
+        img = sharpen_image(img, sharpen_amount)
+        steps.append("선명도 보정")
+
+    # 5. 커스텀 리사이즈
     if target_w and target_h:
-        img = resize_image(img, int(target_w), int(target_h))
-        status += f" → {int(target_w)}x{int(target_h)}로 리사이즈"
+        img = resize_to_target(img, int(target_w), int(target_h))
+        steps.append(f"{int(target_w)}x{int(target_h)} 리사이즈")
+
+    final_h, final_w = img.shape[:2]
+    status = " → ".join(steps) if steps else "변경 없음"
+    status = f"({original_w}x{original_h} → {final_w}x{final_h}) {status}"
 
     return img, status
 
@@ -139,7 +132,7 @@ def create_zip(file_paths: list[str]) -> str:
 # D. 메인 파이프라인
 # ---------------------------------------------------------------------------
 
-def run_pipeline(files, width, height, use_ai):
+def run_pipeline(files, scale, denoise_strength, sharpen_amount, use_auto_contrast, width, height):
     """전체 파이프라인을 실행합니다."""
     if not files:
         return [], None, "⚠️ 이미지를 업로드해 주세요."
@@ -158,10 +151,12 @@ def run_pipeline(files, width, height, use_ai):
     output_paths = []
     statuses = []
 
-    for i, file_path in enumerate(files):
+    for file_path in files:
         try:
-            img, status = process_single(file_path, target_w, target_h, use_ai)
-
+            img, status = process_single(
+                file_path, scale, denoise_strength, sharpen_amount,
+                use_auto_contrast, target_w, target_h,
+            )
             # 결과 저장
             name = Path(file_path).stem
             out_path = os.path.join(output_dir, f"{name}_processed.png")
@@ -184,45 +179,74 @@ def run_pipeline(files, width, height, use_ai):
     return gallery_images, zip_path, status_text
 
 
-# GPU 데코레이터 적용
-run_pipeline = GPU_DECORATOR(run_pipeline)
-
-
 # ---------------------------------------------------------------------------
 # E. Gradio UI
 # ---------------------------------------------------------------------------
 
 with gr.Blocks(
     theme=gr.themes.Soft(),
-    title="AI 이미지 업스케일러",
+    title="이미지 업스케일러 & 보정 도구",
 ) as demo:
-    gr.Markdown("# 🖼️ AI 이미지 업스케일러")
-    gr.Markdown("이미지를 드래그 앤 드롭으로 업로드하면 AI가 고화질로 변환합니다.")
+    gr.Markdown("# 🖼️ 이미지 업스케일러 & 보정 도구")
+    gr.Markdown("이미지를 드래그 앤 드롭으로 업로드하면 고화질로 변환하고 자동 보정합니다.")
 
     with gr.Row():
         # 왼쪽: 입력 영역
         with gr.Column(scale=1):
             file_input = gr.File(
-                label="이미지 업로드 (여러 파일 가능)",
+                label="📁 이미지 업로드 (여러 파일 가능)",
                 file_count="multiple",
                 file_types=["image"],
                 type="filepath",
             )
+
+            gr.Markdown("### ⚙️ 처리 옵션")
+
+            scale_input = gr.Slider(
+                label="확대 배율",
+                minimum=1,
+                maximum=4,
+                step=1,
+                value=2,
+                info="1 = 원본 유지, 2 = 2배, 3 = 3배, 4 = 4배",
+            )
+            denoise_input = gr.Slider(
+                label="노이즈 제거 강도",
+                minimum=0,
+                maximum=3,
+                step=1,
+                value=1,
+                info="0 = 끄기, 1 = 약하게, 2 = 보통, 3 = 강하게",
+            )
+            sharpen_input = gr.Slider(
+                label="선명도 보정",
+                minimum=0.0,
+                maximum=2.0,
+                step=0.5,
+                value=0.5,
+                info="0 = 끄기, 0.5 = 약하게, 1.0 = 보통, 2.0 = 강하게",
+            )
+            contrast_input = gr.Checkbox(
+                label="자동 대비/밝기 보정",
+                value=True,
+            )
+
+            gr.Markdown("### 📐 커스텀 리사이즈 (선택)")
             with gr.Row():
                 width_input = gr.Number(
-                    label="가로 크기 (px)",
+                    label="가로 (px)",
                     precision=0,
                     minimum=1,
                     maximum=8192,
                 )
                 height_input = gr.Number(
-                    label="세로 크기 (px)",
+                    label="세로 (px)",
                     precision=0,
                     minimum=1,
                     maximum=8192,
                 )
-            gr.Markdown("*비워두면 원본의 4배 크기로 출력됩니다.*")
-            ai_toggle = gr.Checkbox(label="AI 업스케일링 사용", value=True)
+            gr.Markdown("*비워두면 확대 배율만큼 크기가 늘어납니다.*")
+
             run_btn = gr.Button("🚀 처리 시작", variant="primary", size="lg")
             status = gr.Textbox(label="처리 상태", interactive=False, lines=6)
 
@@ -238,7 +262,10 @@ with gr.Blocks(
 
     run_btn.click(
         fn=run_pipeline,
-        inputs=[file_input, width_input, height_input, ai_toggle],
+        inputs=[
+            file_input, scale_input, denoise_input, sharpen_input,
+            contrast_input, width_input, height_input,
+        ],
         outputs=[gallery, zip_output, status],
     )
 
@@ -246,4 +273,4 @@ with gr.Blocks(
 # F. 실행
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    demo.launch()
+    demo.launch(server_name="0.0.0.0", server_port=int(os.environ.get("PORT", 7860)))
