@@ -1,0 +1,10 @@
+torch
+torchvision
+realesrgan
+basicsr
+gfpgan
+facexlib
+Pillow
+opencv-python-headless
+numpy
+spaces
