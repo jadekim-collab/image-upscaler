@@ -1,4 +1,11 @@
-gradio==4.44.1
+torch
+torchvision
+realesrgan
+basicsr
+gfpgan
+facexlib
 Pillow
 opencv-python-headless
 numpy
+gradio
+spaces
