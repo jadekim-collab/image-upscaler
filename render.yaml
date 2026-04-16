@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: image-upscaler
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    envVars:
+      - key: PORT
+        value: "7860"
+      - key: PYTHON_VERSION
+        value: "3.11.6"
